@@ -43,6 +43,15 @@ final class VMSessionViewModel: ObservableObject {
     @Published private(set) var x86WaitingForKey = false
     @Published private(set) var x86ExecutionTrace: [String] = []
 
+    // Pacing. The toy engine deliberately crawls (one visible instruction every
+    // half second) so a person can watch it. The real interpreter must not: a boot
+    // loader needs thousands of instructions just to print a line or read a sector,
+    // so it runs a batch per tick — roughly 250,000 instructions per second.
+    private let toyTickIntervalNanoseconds: UInt64 = 500_000_000
+    private let x86TickIntervalNanoseconds: UInt64 = 20_000_000
+    private let x86StepsPerTick = 5_000
+    private var ticksSinceStatsUpdate = 0
+
     private let engine = DemoPCEngine()
     private var x86CPU: X86CPU?
     private let osProfile: GuestOSProfile
@@ -122,25 +131,47 @@ final class VMSessionViewModel: ObservableObject {
         startTickLoop()
     }
 
-    /// Loads the real, already-validated boot sector bytes into a fresh
-    /// `X86CPU` at the standard BIOS boot address (0000:7C00), wires its
-    /// disk services to the real attached ISO using the right sector-size
-    /// convention for how the boot image was found, and sets DL to the
-    /// conventional boot-drive value most bootloaders expect. From here,
-    /// `tick()` steps this CPU instead of the toy engine.
+    /// Where a BIOS hands control for each boot path. El Torito: the catalog's
+    /// load segment, offset 0 (07C0:0000 by default — the same physical address
+    /// as 0000:7C00 but a different CS, which some boot code notices). A hybrid
+    /// image booted as a disk's MBR: the classic 0000:7C00.
+    private func startAddress(for convention: BootSectorConvention) -> (segment: UInt16, offset: UInt16) {
+        switch convention {
+        case .elTorito(_, let loadSegment, _): return (loadSegment, 0x0000)
+        case .hybridMBR: return (0x0000, 0x7C00)
+        }
+    }
+
+    /// Loads the real, already-validated boot code into a fresh `X86CPU` at
+    /// the address the boot path implies (all `sectorCount` sectors of an El
+    /// Torito image, or the 512-byte MBR), wires its disk services to the real
+    /// attached ISO using the right sector-size convention, and sets DL to the
+    /// boot-drive number the guest expects (0xE0 for a CD, 0x80 for a disk).
+    /// From here, `tick()` steps this CPU instead of the toy engine.
     private func setUpRealX86Engine(bootPlan: (bytes: [UInt8], convention: BootSectorConvention), isoURL: URL) {
         let sectorSize: Int
+        var bootInfo = BIOSBootInfo()
         switch bootPlan.convention {
-        case .elTorito: sectorSize = 2048
-        case .hybridMBR: sectorSize = 512
+        case .elTorito(let lba, let loadSegment, let sectorCount):
+            sectorSize = 2048
+            bootInfo.bootDriveNumber = 0xE0
+            bootInfo.elTorito = ElToritoBootInfo(imageLBA: lba, loadSegment: loadSegment, sectorCount: sectorCount)
+        case .hybridMBR:
+            sectorSize = 512
+            bootInfo.bootDriveNumber = 0x80
         }
+        let start = startAddress(for: bootPlan.convention)
 
-        let services = X86BIOSServices(isoFileURL: isoURL, sectorSizeBytes: sectorSize)
+        let services = X86BIOSServices(isoFileURL: isoURL, sectorSizeBytes: sectorSize, bootInfo: bootInfo)
         let cpu = X86CPU(biosServices: services)
-        cpu.regs.cs = 0x0000
-        cpu.regs.ip = 0x7C00
-        cpu.regs.dl = 0x80 // conventional boot-drive number most boot code expects
-        cpu.loadBytes(bootPlan.bytes, atPhysicalAddress: cpu.physicalAddress(segment: 0, offset: 0x7C00))
+        cpu.regs.cs = start.segment
+        cpu.regs.ip = start.offset
+        cpu.regs.ds = 0
+        cpu.regs.es = 0
+        cpu.regs.ss = 0
+        cpu.regs.sp = 0x7C00 // stack grows down from just below the boot address
+        cpu.regs.dl = bootInfo.bootDriveNumber
+        cpu.loadBytes(bootPlan.bytes, atPhysicalAddress: cpu.physicalAddress(segment: start.segment, offset: start.offset))
 
         x86CPU = cpu
         usingRealX86 = true
@@ -181,11 +212,13 @@ final class VMSessionViewModel: ObservableObject {
 
             guard generation == sessionGeneration else { return nil }
             let plan = result.bootLoadPlan
-            bootLog.append(
-                plan != nil
-                    ? "Boot sector accepted. Loading the real x86 interpreter at 0000:7C00…"
-                    : "No valid boot sector found on this disc. Continuing with the demo engine."
-            )
+            if let plan {
+                let start = startAddress(for: plan.convention)
+                let startText = String(format: "%04X:%04X", UInt32(start.segment), UInt32(start.offset))
+                bootLog.append("Boot code accepted (\(plan.bytes.count) bytes). Starting the real x86 interpreter at \(startText)…")
+            } else {
+                bootLog.append("No valid boot sector found on this disc. Continuing with the demo engine.")
+            }
             try? await Task.sleep(nanoseconds: 450_000_000)
             return plan
         } catch {
@@ -200,7 +233,8 @@ final class VMSessionViewModel: ObservableObject {
         tickTask?.cancel()
         tickTask = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                let interval = usingRealX86 ? x86TickIntervalNanoseconds : toyTickIntervalNanoseconds
+                try? await Task.sleep(nanoseconds: interval)
                 guard !Task.isCancelled else { return }
                 tick()
             }
@@ -216,26 +250,46 @@ final class VMSessionViewModel: ObservableObject {
             tickToyEngine()
         }
 
-        simulatedCPUUsagePercent = Double.random(in: 8...27)
-        let ramCeiling = max(64.0, Double(vm.ramMB) * 0.35)
-        simulatedMemoryUsedMB = Int(Double.random(in: (ramCeiling * 0.4)...ramCeiling))
+        // These two numbers are decoration, not measurements. Refresh them about
+        // twice a second regardless of how fast the engine ticks, so a fast tick
+        // doesn't make them flicker and re-render the screen 50 times a second.
+        ticksSinceStatsUpdate += 1
+        let ticksPerStatsUpdate = usingRealX86 ? 25 : 1
+        if ticksSinceStatsUpdate >= ticksPerStatsUpdate {
+            ticksSinceStatsUpdate = 0
+            simulatedCPUUsagePercent = Double.random(in: 8...27)
+            let ramCeiling = max(64.0, Double(vm.ramMB) * 0.35)
+            simulatedMemoryUsedMB = Int(Double.random(in: (ramCeiling * 0.4)...ramCeiling))
+        }
     }
 
-    /// Steps the real interpreter once and copies its state out for
-    /// display. Stops calling `step()` once the CPU has stopped itself
-    /// (halted, or hit something unsupported) — there's nothing further
-    /// to execute, but the final state stays on screen rather than
-    /// vanishing or resetting.
+    /// Runs a batch of instructions on the real interpreter and copies its
+    /// state out for display. The batch ends early when the CPU stops itself
+    /// (halted, endless loop, or something unsupported — the final state then
+    /// stays on screen rather than vanishing or resetting) or when the guest
+    /// blocks waiting for a key (re-running the same blocked INT 16h for the
+    /// rest of the batch would just burn battery). Published state is only
+    /// updated when something actually changed, so an idle or finished guest
+    /// doesn't re-render the screen 50 times a second.
     private func tickRealX86(_ cpu: X86CPU) {
-        if !cpu.stopReason.isStopped {
+        var remaining = x86StepsPerTick
+        while remaining > 0 && !cpu.stopReason.isStopped {
             cpu.step()
+            remaining -= 1
+            if cpu.isWaitingForKey { break }
         }
+
+        let changed = cpu.instructionsExecuted != x86InstructionsExecuted
+            || cpu.stopReason != x86StopReason
+            || cpu.isWaitingForKey != x86WaitingForKey
+        guard changed else { return }
+
         x86Registers = cpu.regs
         x86ConsoleOutput = cpu.biosServices.consoleOutput
         x86StopReason = cpu.stopReason
         x86InstructionsExecuted = cpu.instructionsExecuted
         x86WaitingForKey = cpu.isWaitingForKey
-        x86ExecutionTrace = cpu.executionTrace
+        x86ExecutionTrace = cpu.recentTrace(8)
         simulatedDiskActive = cpu.instructionsExecuted > 0 && !cpu.stopReason.isStopped
     }
 
